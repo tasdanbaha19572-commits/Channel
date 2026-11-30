@@ -1015,7 +1015,37 @@
     const tk = (src, tgt, text) => src + '>' + tgt + '|' + text;
     const srcOf = s => (s && s.lang) || 'en';
     const langName = code => (LANGS.find(l => l.code === code) || { native: code }).native;
-    const wantsTr = (s, key) => srcOf(s) !== state.lang && (state.auto !== flipped.has(key));
+
+    // The channel language is only a hint. RSS providers sometimes publish
+    // content in another language, so inspect the actual text before translating.
+    function detectSourceLang(text, hint = 'en') {
+      const s = String(text || '').trim();
+      if (!s) return hint;
+
+      if (/[ぁ-ゖァ-ヺ一-龯々〆〄]/.test(s)) return 'ja';
+
+      const lower = ' ' + s.toLowerCase() + ' ';
+      const scores = {
+        tr: / (ve|bir|için|ile|olan|olarak|değil|haber|son|bugün|türkiye) /g,
+        de: / (und|der|die|das|ein|eine|für|mit|nicht|ist|deutschland|nachrichten) /g,
+        nl: / (en|het|een|van|voor|met|niet|nieuws|nederland) /g,
+        fr: / (et|le|la|les|un|une|pour|avec|pas|france|actualités) /g,
+        es: / (y|el|la|los|las|una|para|con|no|españa|noticias) /g,
+        en: / (the|and|of|to|for|with|not|is|news|united|states) /g
+      };
+
+      let best = hint;
+      let bestScore = 0;
+      for (const [code, rx] of Object.entries(scores)) {
+        const score = (lower.match(rx) || []).length;
+        if (score > bestScore) {
+          best = code;
+          bestScore = score;
+        }
+      }
+      return best;
+    }
+    const wantsTr = (s, key, src = srcOf(s)) => src !== state.lang && (state.auto !== flipped.has(key));
 
     const regionNames = {};
     function countryName(code, fallback) {
@@ -1048,7 +1078,7 @@
         const data = await fetchJson('/api/translate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ texts, source: src, target: tgt })
+          body: JSON.stringify({ texts, source: detectSourceLang(texts.join(' '), src), target: tgt })
         }, 20000);
         if (!data || !Array.isArray(data.translations) || data.translations.length !== texts.length) throw new Error('bad response');
         return data.translations.map(String);
@@ -1096,10 +1126,11 @@
       const jobs = {};
       items.forEach(([key, s]) => {
         if (!wantsTr(s, key)) return;
-        const src = srcOf(s);
         [s.topic, s.headline, s.summary].forEach(raw => {
           const text = stripHtml(raw);
           if (!text) return;
+          const src = detectSourceLang(text, srcOf(s));
+          if (!wantsTr(s, key, src)) return;
           const k = tk(src, tgt, text);
           if (trCache[k] === undefined && !trFailed.has(k)) (jobs[src] = jobs[src] || new Set()).add(text);
         });
@@ -1133,10 +1164,16 @@
     function cardHTML(s, opts) {
       const t = T();
       const link = safeUrl(s.link);
-      const src = srcOf(s), tgt = state.lang;
+      const tgt = state.lang;
+      const sample = [s.headline, s.summary, s.topic].map(stripHtml).join(' ');
+      const src = detectSourceLang(sample, srcOf(s));
       const foreign = src !== tgt;
-      const wants = foreign && wantsTr(s, opts.key);
-      const lookup = text => { const c = trCache[tk(src, tgt, text)]; return c === undefined ? null : c; };
+      const wants = foreign && wantsTr(s, opts.key, src);
+      const lookup = text => {
+        const detected = detectSourceLang(text, src);
+        const c = trCache[tk(detected, tgt, text)];
+        return c === undefined ? null : c;
+      };
       let topic = stripHtml(opts.tagTopic != null ? opts.tagTopic : s.topic);
       let headline = stripHtml(s.headline), summary = stripHtml(s.summary);
       let shown = false;
@@ -1146,7 +1183,9 @@
         if (hh !== null) { headline = hh; shown = true; }
         if (sh !== null) { summary = sh; shown = true; }
       }
-      const failedNow = wants && !shown && [topic, headline, summary].some(x => trFailed.has(tk(src, tgt, x)));
+      const failedNow = wants && !shown && [topic, headline, summary].some(x =>
+        trFailed.has(tk(detectSourceLang(x, src), tgt, x))
+      );
       let info = '';
       if (foreign) {
         if (wants && shown) info = esc(t.translated + ' · ' + langName(src));
